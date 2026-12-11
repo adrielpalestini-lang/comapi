@@ -6,6 +6,7 @@ const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
+
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -130,39 +131,70 @@ app.get('/api/products/reorder', async (req, res) => {
 });
 
 app.get('/api/products/list', async (req, res) => {
-  const { org_id, page = 1, limit = 20, q } = req.query;
-  const offset = (Number(page) - 1) * Number(limit);
+  const { org_id, page = 1, limit = 20, q, status = 'all', price = 'with' } = req.query;
+  const pageN  = Math.max(Number(page) || 1, 1);
+  const limitN = Math.min(Math.max(Number(limit) || 20, 1), 200);
+  const offset = (pageN - 1) * limitN;
   try {
     const params = [org_id || 1];
-    let searchClause = '';
+    const where = ['p.org_id = $1'];
+
     if (q && q.trim()) {
       params.push(`%${q.trim()}%`);
-      searchClause = `AND (p.sku ILIKE $${params.length} OR p.name ILIKE $${params.length})`;
+      where.push(`(p.sku ILIKE $${params.length} OR p.name ILIKE $${params.length})`);
     }
- 
+    if (status === 'active')   where.push('p.is_active = TRUE');
+    if (status === 'inactive') where.push('p.is_active = FALSE');
+    if (price === 'with')      where.push('COALESCE(p.price_with_tax, 0) > 0');
+    if (price === 'without')   where.push('COALESCE(p.price_with_tax, 0) = 0');
+
+    const whereSql = where.join(' AND ');
+
     const totalRes = await pool.query(
-      `SELECT COUNT(*) FROM v_products_full p WHERE p.org_id = $1 ${searchClause}`,
+      `SELECT COUNT(*) FROM v_products_full p WHERE ${whereSql}`,
       params
     );
- 
-    params.push(limit, offset);
+    const total = Number(totalRes.rows[0].count);
+
+    params.push(limitN, offset);
     const result = await pool.query(
       `SELECT p.id, p.sku, p.name, p.description, p.category, p.unit_type, p.pieces_per_box,
               p.stock_alert_limit, p.price_with_tax, p.price_no_tax, p.cost_no_tax,
-              p.is_active
+              p.profit_pct, p.price_updated_at, p.is_active
        FROM v_products_full p
-       WHERE p.org_id = $1 ${searchClause}
+       WHERE ${whereSql}
        ORDER BY p.name
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params
     );
- 
+
     res.json({
       products: result.rows,
-      total: Number(totalRes.rows[0].count),
-      page: Number(page),
-      totalPages: Math.ceil(Number(totalRes.rows[0].count) / Number(limit)),
+      total,
+      page: pageN,
+      totalPages: Math.max(Math.ceil(total / limitN), 1),
     });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/products/:id/price-history', async (req, res) => {
+  const { id } = req.params;
+  const { org_id } = req.query;
+  try {
+    const result = await pool.query(
+      `SELECT pp.id, pp.sku, pp.cost_no_tax, pp.price_no_tax, pp.price_with_tax,
+              pp.tax_rate, pp.profit, pp.profit_pct, pp.created_at, pp.notes,
+              u.name AS user_name
+       FROM product_prices pp
+       LEFT JOIN users u ON u.id = pp.created_by
+       WHERE pp.org_id = $2
+         AND pp.sku = (SELECT sku FROM products WHERE id = $1)
+       ORDER BY pp.created_at DESC, pp.id DESC`,
+      [id, org_id || 1]
+    );
+    res.json(result.rows);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
