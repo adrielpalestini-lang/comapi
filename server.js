@@ -129,6 +129,45 @@ app.get('/api/products/reorder', async (req, res) => {
   }
 });
 
+app.get('/api/products/list', async (req, res) => {
+  const { org_id, page = 1, limit = 20, q } = req.query;
+  const offset = (Number(page) - 1) * Number(limit);
+  try {
+    const params = [org_id || 1];
+    let searchClause = '';
+    if (q && q.trim()) {
+      params.push(`%${q.trim()}%`);
+      searchClause = `AND (p.sku ILIKE $${params.length} OR p.name ILIKE $${params.length})`;
+    }
+ 
+    const totalRes = await pool.query(
+      `SELECT COUNT(*) FROM v_products_full p WHERE p.org_id = $1 ${searchClause}`,
+      params
+    );
+ 
+    params.push(limit, offset);
+    const result = await pool.query(
+      `SELECT p.id, p.sku, p.name, p.description, p.category, p.unit_type, p.pieces_per_box,
+              p.stock_alert_limit, p.price_with_tax, p.price_no_tax, p.cost_no_tax,
+              p.is_active
+       FROM v_products_full p
+       WHERE p.org_id = $1 ${searchClause}
+       ORDER BY p.name
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+ 
+    res.json({
+      products: result.rows,
+      total: Number(totalRes.rows[0].count),
+      page: Number(page),
+      totalPages: Math.ceil(Number(totalRes.rows[0].count) / Number(limit)),
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.get('/api/products/:sku', async (req, res) => {
   const { sku } = req.params;
   const { org_id } = req.query;
@@ -1761,44 +1800,7 @@ app.get('/api/cash-cuts/current-sales', async (req, res) => {
 
 // ================= PRODUCTOS: LISTADO Y EDICIÓN (para el dashboard) =================
  
-app.get('/api/products/list', async (req, res) => {
-  const { org_id, page = 1, limit = 20, q } = req.query;
-  const offset = (Number(page) - 1) * Number(limit);
-  try {
-    const params = [org_id || 1];
-    let searchClause = '';
-    if (q && q.trim()) {
-      params.push(`%${q.trim()}%`);
-      searchClause = `AND (p.sku ILIKE $${params.length} OR p.name ILIKE $${params.length})`;
-    }
- 
-    const totalRes = await pool.query(
-      `SELECT COUNT(*) FROM v_products_full p WHERE p.org_id = $1 ${searchClause}`,
-      params
-    );
- 
-    params.push(limit, offset);
-    const result = await pool.query(
-      `SELECT p.id, p.sku, p.name, p.description, p.category, p.unit_type, p.pieces_per_box,
-              p.stock_alert_limit, p.price_with_tax, p.price_no_tax, p.cost_no_tax,
-              p.is_active
-       FROM v_products_full p
-       WHERE p.org_id = $1 ${searchClause}
-       ORDER BY p.name
-       LIMIT $${params.length - 1} OFFSET $${params.length}`,
-      params
-    );
- 
-    res.json({
-      products: result.rows,
-      total: Number(totalRes.rows[0].count),
-      page: Number(page),
-      totalPages: Math.ceil(Number(totalRes.rows[0].count) / Number(limit)),
-    });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
+
  
 app.put('/api/products/:id', async (req, res) => {
   const { id } = req.params;
