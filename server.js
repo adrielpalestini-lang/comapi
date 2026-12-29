@@ -391,7 +391,7 @@ app.post('/api/sales', async (req, res) => {
     const subtotalVenta = items.reduce(
       (acc, item) => acc + (parseFloat(item.price) * item.quantity), 0
     );
-    const totalConIva = Math.max(subtotalVenta * 1.16 - (Number(discount_amount) || 0), 0);
+  const totalConIva = Math.max(subtotalVenta - (Number(discount_amount) || 0), 0);
 
   const saleRes = await client.query(
       `INSERT INTO sales (org_id, warehouse_id, total, discount_amount, discount_notes, random_code, user_id, customer_id, created_at)
