@@ -383,7 +383,7 @@ app.put('/api/customers/:id', async (req, res) => {
 
 // ================= VENTAS =================
 app.post('/api/sales', async (req, res) => {
-  const { org_id, warehouse_id, items, payments, user_id, customer_id, discount_amount, discount_notes, random_code} = req.body;
+  const { org_id, warehouse_id, register_id, items, payments, user_id, customer_id, discount_amount, discount_notes, random_code} = req.body;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -394,9 +394,9 @@ app.post('/api/sales', async (req, res) => {
   const totalConIva = Math.max(subtotalVenta - (Number(discount_amount) || 0), 0);
 
   const saleRes = await client.query(
-      `INSERT INTO sales (org_id, warehouse_id, total, discount_amount, discount_notes, random_code, user_id, customer_id, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW()) RETURNING id`,
-      [org_id || 1, warehouse_id || 1, totalConIva, discount_amount || 0, discount_notes || null,
+      `INSERT INTO sales (org_id, warehouse_id, register_id, total, discount_amount, discount_notes, random_code, user_id, customer_id, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW()) RETURNING id`,
+      [org_id || 1, warehouse_id || 1, regId(register_id), totalConIva, discount_amount || 0, discount_notes || null,
        random_code || null, user_id || null, customer_id || null]
     );
 
@@ -470,6 +470,7 @@ app.post('/api/sales', async (req, res) => {
     client.release();
   }
 });
+
 
 // ================= COMPRAS =================
 app.get('/api/purchases', async (req, res) => {
@@ -746,7 +747,7 @@ app.get('/api/search/all', async (req, res) => {
 
 // Registrar venta de cafetería (descuenta ingredientes del inventario)
 app.post('/api/cafe/sales', async (req, res) => {
-const { org_id, warehouse_id, items, payments, user_id, customer_id, discount_amount, discount_notes, random_code } = req.body;
+const { org_id, warehouse_id, register_id, items, payments, user_id, customer_id, discount_amount, discount_notes, random_code } = req.body;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -755,9 +756,9 @@ const { org_id, warehouse_id, items, payments, user_id, customer_id, discount_am
     const total = Math.max(subtotal - (Number(discount_amount) || 0), 0);
 
 const saleRes = await client.query(
-  `INSERT INTO sales (org_id, warehouse_id, total, discount_amount, discount_notes, random_code, user_id, customer_id, created_at)
-   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW()) RETURNING id`,
-  [org_id || 2, warehouse_id || 1, total, discount_amount || 0, discount_notes || null,
+  `INSERT INTO sales (org_id, warehouse_id, register_id, total, discount_amount, discount_notes, random_code, user_id, customer_id, created_at)
+   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW()) RETURNING id`,
+  [org_id || 2, warehouse_id || 1, regId(register_id), total, discount_amount || 0, discount_notes || null,
    random_code || null, user_id || null, customer_id || null]
 );
     const saleId = saleRes.rows[0].id;
@@ -1048,7 +1049,23 @@ app.put('/api/organizations/:id/loyalty-settings', async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 });
-
+const regId = (v) => Number(v) || 1;
+app.get('/api/cash-registers', async (req, res) => {
+  const { warehouse_id } = req.query;
+  try {
+    const result = await pool.query(
+      `SELECT r.id, r.name, r.warehouse_id,
+              EXISTS (SELECT 1 FROM cash_shifts s WHERE s.register_id = r.id AND s.status = 'open') AS has_open_shift
+       FROM cash_registers r
+       WHERE r.is_active = TRUE AND ($1::int IS NULL OR r.warehouse_id = $1)
+       ORDER BY r.id`,
+      [warehouse_id || null]
+    );
+    res.json(result.rows);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
 
 // ================= CORTE DE CAJA =================
 /*app.post('/api/cash-cuts', async (req, res) => {
@@ -1204,18 +1221,19 @@ app.put('/api/organizations/:id/loyalty-settings', async (req, res) => {
 
 // Resumen desde el último corte (o desde siempre si no hay ninguno)
 app.get('/api/cash-cuts/summary', async (req, res) => {
-  const { warehouse_id, shift_id } = req.query;
+  const { register_id, shift_id } = req.query;
+  const reg = regId(register_id);
   try {
     const lastCut = await pool.query(
-      `SELECT period_end FROM cash_cuts WHERE warehouse_id = $1 ORDER BY period_end DESC LIMIT 1`,
-      [warehouse_id || 1]
+      `SELECT period_end FROM cash_cuts WHERE register_id = $1 ORDER BY period_end DESC LIMIT 1`,
+      [reg]
     );
     const since = lastCut.rows[0]?.period_end || '1970-01-01';
 
     const salesRes = await pool.query(
       `SELECT COALESCE(SUM(s.total), 0) AS sales_total, COUNT(*) AS sale_count
-       FROM sales s WHERE s.warehouse_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled`,
-      [warehouse_id || 1, since]
+       FROM sales s WHERE s.register_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled`,
+      [reg, since]
     );
 
     const byMethod = await pool.query(
@@ -1223,20 +1241,22 @@ app.get('/api/cash-cuts/summary', async (req, res) => {
        FROM sale_payments sp
        JOIN sales s ON s.id = sp.sale_id
        JOIN payment_methods pm ON pm.id = sp.payment_method_id
-       WHERE s.warehouse_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled
+       WHERE s.register_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled
        GROUP BY pm.name ORDER BY pm.name`,
-      [warehouse_id || 1, since]
+      [reg, since]
     );
 
-   const returnsRes = await pool.query(
-  `SELECT COALESCE(SUM(r.amount), 0) AS total
-   FROM sale_returns r
-   JOIN sales s ON s.id = r.original_sale_id
-   WHERE r.warehouse_id = $1 AND r.created_at > $2
-     AND ( s.created_at <= $2
-           OR (r.return_type = 'partial' AND NOT s.is_cancelled) )`,
-  [warehouse_id || 1, since]
-);
+    // Dinero devuelto desde ESTA caja. La cancelación total de una venta de esta misma caja
+    // y del periodo abierto no cuenta: esa venta simplemente ya no suma.
+    const returnsRes = await pool.query(
+      `SELECT COALESCE(SUM(r.amount), 0) AS total
+       FROM sale_returns r
+       JOIN sales s ON s.id = r.original_sale_id
+       WHERE r.register_id = $1 AND r.created_at > $2
+         AND ( s.created_at <= $2 OR s.register_id <> $1
+               OR (r.return_type = 'partial' AND NOT s.is_cancelled) )`,
+      [reg, since]
+    );
     const returnsTotal = Number(returnsRes.rows[0].total);
 
     // Ventas por método (bruto). Las devoluciones se muestran aparte
@@ -1257,11 +1277,11 @@ app.get('/api/cash-cuts/summary', async (req, res) => {
  JOIN sales s ON s.id = sr.original_sale_id
  LEFT JOIN sale_return_items i ON i.return_id = sr.id
  LEFT JOIN users u ON u.id = sr.user_id
- WHERE sr.warehouse_id = $1 AND sr.created_at > $2
-   AND ( s.created_at <= $2 OR (sr.return_type = 'partial' AND NOT s.is_cancelled) )
+ WHERE sr.register_id = $1 AND sr.created_at > $2
+   AND ( s.created_at <= $2 OR s.register_id <> $1 OR (sr.return_type = 'partial' AND NOT s.is_cancelled) )
  GROUP BY sr.id, u.name
  ORDER BY sr.created_at`,
-      [warehouse_id || 1, since]
+      [reg, since]
     );
 
     let openingFund = 0;
@@ -1270,13 +1290,13 @@ app.get('/api/cash-cuts/summary', async (req, res) => {
       openingFund = Number(shiftRes.rows[0]?.opening_fund || 0);
     }
 
-    // Egresos aplicados y aún no cubiertos (más antiguos primero)
+    // Egresos aplicados en ESTA caja y aún no cubiertos (más antiguos primero)
     const expensesRes = await pool.query(
       `SELECT id, concept, amount, remaining_amount, applied_at
        FROM expenses
-       WHERE warehouse_id = $1 AND status = 'applied' AND remaining_amount > 0
+       WHERE register_id = $1 AND status = 'applied' AND remaining_amount > 0
        ORDER BY applied_at ASC`,
-      [warehouse_id || 1]
+      [reg]
     );
     const egressTotal = expensesRes.rows.reduce((a, e) => a + Number(e.remaining_amount), 0);
 
@@ -1332,25 +1352,38 @@ app.get('/api/cash-cuts/summary', async (req, res) => {
   }
 });
 // Cerrar el corte con el efectivo contado físicamente
+// Cerrar el corte con el efectivo contado físicamente
 app.post('/api/cash-cuts', async (req, res) => {
   const {
-    warehouse_id, user_id, counted_cash, denomination_breakdown, counted_methods,
+    warehouse_id, register_id, user_id, counted_cash, denomination_breakdown, counted_methods,
     shift_id, fund_action, next_opening_fund, manual_adjustments,
   } = req.body;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
+    // El turno manda: el corte es de la caja del turno (si viene); si no, de la caja indicada
+    let reg = regId(register_id);
+    if (shift_id) {
+      const sh = await client.query(
+        `SELECT register_id, status FROM cash_shifts WHERE id = $1 FOR UPDATE`, [shift_id]);
+      if (sh.rows.length === 0) throw new Error('El turno no existe');
+      if (sh.rows[0].status !== 'open') throw new Error('Este turno ya se cerró. Vuelve a abrir la caja.');
+      reg = sh.rows[0].register_id;
+    }
+    // Dos cortes al mismo tiempo en la misma caja: el segundo espera al primero
+    await client.query('SELECT pg_advisory_xact_lock(918273, $1)', [reg]);
+
     const lastCut = await client.query(
-      `SELECT period_end FROM cash_cuts WHERE warehouse_id = $1 ORDER BY period_end DESC LIMIT 1`,
-      [warehouse_id || 1]
+      `SELECT period_end FROM cash_cuts WHERE register_id = $1 ORDER BY period_end DESC LIMIT 1`,
+      [reg]
     );
     const since = lastCut.rows[0]?.period_end || '1970-01-01';
 
     const salesRes = await client.query(
       `SELECT COALESCE(SUM(s.total), 0) AS sales_total
-       FROM sales s WHERE s.warehouse_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled`,
-      [warehouse_id || 1, since]
+       FROM sales s WHERE s.register_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled`,
+      [reg, since]
     );
 
     const byMethod = await client.query(
@@ -1358,19 +1391,19 @@ app.post('/api/cash-cuts', async (req, res) => {
        FROM sale_payments sp
        JOIN sales s ON s.id = sp.sale_id
        JOIN payment_methods pm ON pm.id = sp.payment_method_id
-       WHERE s.warehouse_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled
+       WHERE s.register_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled
        GROUP BY pm.name`,
-      [warehouse_id || 1, since]
+      [reg, since]
     );
 
     const returnsRes = await client.query(
       `SELECT COALESCE(SUM(r.amount), 0) AS total
        FROM sale_returns r
        JOIN sales s ON s.id = r.original_sale_id
-       WHERE r.warehouse_id = $1 AND r.created_at > $2
-         AND ( s.created_at <= $2
+       WHERE r.register_id = $1 AND r.created_at > $2
+         AND ( s.created_at <= $2 OR s.register_id <> $1
                OR (r.return_type = 'partial' AND NOT s.is_cancelled) )`,
-      [warehouse_id || 1, since]
+      [reg, since]
     );
     const returnsTotal = Number(returnsRes.rows[0].total);
 
@@ -1388,9 +1421,9 @@ app.post('/api/cash-cuts', async (req, res) => {
 
     const expensesRes = await client.query(
       `SELECT id, remaining_amount FROM expenses
-       WHERE warehouse_id = $1 AND status = 'applied' AND remaining_amount > 0
+       WHERE register_id = $1 AND status = 'applied' AND remaining_amount > 0
        ORDER BY applied_at ASC`,
-      [warehouse_id || 1]
+      [reg]
     );
     const egressTotal = expensesRes.rows.reduce((a, e) => a + Number(e.remaining_amount), 0);
 
@@ -1448,14 +1481,14 @@ app.post('/api/cash-cuts', async (req, res) => {
 
     const cutResult = await client.query(
       `INSERT INTO cash_cuts
-       (org_id, warehouse_id, user_id, period_start, period_end, sales_total,
+       (org_id, warehouse_id, register_id, user_id, period_start, period_end, sales_total,
         payments_breakdown, counted_cash, expected_cash, difference, denomination_breakdown, shift_id, manual_adjustments)
-       VALUES (NULL,$1,$2,$3,NOW(),$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+       VALUES (NULL,$1,$12,$2,$3,NOW(),$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
       [warehouse_id || 1, user_id || null, since,
        Number(salesRes.rows[0].sales_total) + manualCash + manualCardTotal,
        JSON.stringify(byMethodFull), counted_cash, expectedCashWithFund, difference,
        JSON.stringify(denomination_breakdown || []), shift_id || null,
-       JSON.stringify(manual_adjustments || [])]
+       JSON.stringify(manual_adjustments || []), reg]
     );
     const cutId = cutResult.rows[0].id;
 
@@ -1485,151 +1518,18 @@ app.post('/api/cash-cuts', async (req, res) => {
   }
 });
 
-// Devolución parcial de un ticket (tienda y/o café)
-app.post('/api/sales/:id/return', async (req, res) => {
-  const saleId = Number(req.params.id);
-  const { warehouse_id, user_id, reason, items } = req.body;
-
-  if (!reason || !String(reason).trim())
-    return res.status(400).json({ error: 'El motivo es obligatorio' });
-  if (!Array.isArray(items) || items.length === 0)
-    return res.status(400).json({ error: 'No hay productos para devolver' });
-
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-
-    const saleRes = await client.query(
-      `SELECT id, org_id, warehouse_id, is_cancelled FROM sales WHERE id = $1 FOR UPDATE`,
-      [saleId]
-    );
-    if (saleRes.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Venta no encontrada' });
-    }
-    const sale = saleRes.rows[0];
-    if (sale.is_cancelled) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'La venta está cancelada, no admite devoluciones' });
-    }
-    const whId = warehouse_id || sale.warehouse_id || 1;
-
-    // 1) Validar y calcular cada línea
-    const lines = [];
-    for (const it of items) {
-      const qty = Number(it.quantity);
-      if (!(qty > 0)) throw new Error('Cantidad inválida');
-
-      if (it.sale_detail_id) {
-        const d = await client.query(
-          `SELECT sd.id, sd.product_id, sd.quantity, sd.unit_price, p.name
-           FROM sale_details sd JOIN products p ON p.id = sd.product_id
-           WHERE sd.id = $1 AND sd.sale_id = $2`,
-          [it.sale_detail_id, saleId]
-        );
-        if (d.rows.length === 0) throw new Error('Producto no pertenece a este ticket');
-        const r = await client.query(
-          `SELECT COALESCE(SUM(quantity),0) AS done FROM sale_return_items WHERE sale_detail_id = $1`,
-          [it.sale_detail_id]
-        );
-        const available = Number(d.rows[0].quantity) - Number(r.rows[0].done);
-        if (qty > available + 0.0001)
-          throw new Error(`"${d.rows[0].name}": solo quedan ${available} por devolver`);
-        lines.push({
-          type: 'store', detailId: d.rows[0].id, productId: d.rows[0].product_id,
-          name: d.rows[0].name, qty, unitPrice: Number(d.rows[0].unit_price),
-          restock: it.restock !== false,
-        });
-      } else if (it.cafe_sale_detail_id) {
-        // ⚠️ Ajusta los nombres de columna si cafe_sale_details usa otros
-        const d = await client.query(
-          `SELECT id, product_name AS name, quantity, unit_price
-           FROM cafe_sale_details WHERE id = $1 AND sale_id = $2`,
-          [it.cafe_sale_detail_id, saleId]
-        );
-        if (d.rows.length === 0) throw new Error('Producto de café no pertenece a este ticket');
-        const r = await client.query(
-          `SELECT COALESCE(SUM(quantity),0) AS done FROM sale_return_items WHERE cafe_sale_detail_id = $1`,
-          [it.cafe_sale_detail_id]
-        );
-        const available = Number(d.rows[0].quantity) - Number(r.rows[0].done);
-        if (qty > available + 0.0001)
-          throw new Error(`"${d.rows[0].name}": solo quedan ${available} por devolver`);
-        lines.push({
-          type: 'cafe', detailId: d.rows[0].id, name: d.rows[0].name,
-          qty, unitPrice: Number(d.rows[0].unit_price), restock: false,
-        });
-      } else {
-        throw new Error('Línea sin identificador de detalle');
-      }
-    }
-
-    const total = Number(lines.reduce((a, l) => a + l.unitPrice * l.qty, 0).toFixed(2));
-
-    // 2) Cabecera de la devolución
-    const retRes = await client.query(
-      `INSERT INTO sale_returns (original_sale_id, warehouse_id, amount, reason, user_id, return_type)
-       VALUES ($1,$2,$3,$4,$5,'partial') RETURNING id`,
-      [saleId, whId, total, String(reason).trim(), user_id || null]
-    );
-    const returnId = retRes.rows[0].id;
-
-    // 3) Detalle + inventario
-    for (const l of lines) {
-      const amount = Number((l.unitPrice * l.qty).toFixed(2));
-      await client.query(
-        `INSERT INTO sale_return_items
-         (return_id, sale_detail_id, cafe_sale_detail_id, product_name, quantity, unit_price, amount, restocked)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [returnId, l.type === 'store' ? l.detailId : null, l.type === 'cafe' ? l.detailId : null,
-         l.name, l.qty, l.unitPrice, amount, l.restock]
-      );
-
-      if (l.type === 'store' && l.restock) {
-        const invRes = await client.query(
-          `SELECT quantity FROM inventory WHERE org_id=$1 AND warehouse_id=$2 AND product_id=$3`,
-          [sale.org_id, whId, l.productId]
-        );
-        const before = parseFloat(invRes.rows[0]?.quantity || 0);
-        const after = before + l.qty;
-
-        await client.query(
-          `INSERT INTO inventory (org_id, warehouse_id, product_id, quantity)
-           VALUES ($1,$2,$3,$4)
-           ON CONFLICT (org_id, warehouse_id, product_id)
-           DO UPDATE SET quantity = $4, last_update = NOW()`,
-          [sale.org_id, whId, l.productId, after]
-        );
-        await client.query(
-          `INSERT INTO inventory_movements
-           (org_id, warehouse_id, product_id, movement_type, quantity,
-            quantity_before, quantity_after, unit_cost, reference_type, reference_id, user_id, notes)
-           VALUES ($1,$2,$3,'devolucion',$4,$5,$6,$7,'return',$8,$9,$10)`,
-          [sale.org_id, whId, l.productId, l.qty, before, after, l.unitPrice,
-           returnId, user_id || null, String(reason).trim()]
-        );
-      }
-    }
-
-    await client.query('COMMIT');
-    res.json({ success: true, returnId, amount: total });
-  } catch (error) {
-    await client.query('ROLLBACK');
-    res.status(400).json({ error: error.message });
-  } finally {
-    client.release();
-  }
-});
-
 
 // Historial de cortes ya realizados
+// Historial de cortes ya realizados
 app.get('/api/cash-cuts', async (req, res) => {
-  const { warehouse_id, page = 1, limit = 15 } = req.query;
+  const { warehouse_id, register_id, page = 1, limit = 15 } = req.query;
   const offset = (Number(page) - 1) * Number(limit);
+  // Con register_id: solo los cortes de esa caja. Sin él: todos los del almacén (como antes).
+  const regFilter = register_id ? Number(register_id) : null;
   try {
     const totalRes = await pool.query(
-      `SELECT COUNT(*) FROM cash_cuts WHERE warehouse_id = $1`,
-      [warehouse_id || 1]
+      `SELECT COUNT(*) FROM cash_cuts WHERE warehouse_id = $1 AND ($2::int IS NULL OR register_id = $2)`,
+      [warehouse_id || 1, regFilter]
     );
     const result = await pool.query(
       `SELECT cc.id, cc.period_start, cc.period_end, cc.sales_total,
@@ -1637,21 +1537,23 @@ app.get('/api/cash-cuts', async (req, res) => {
               cc.payments_breakdown, cc.manual_adjustments,
               u.name AS user_name,
               cs.opening_fund,
+              cc.register_id, cr.name AS register_name,
               (SELECT COALESCE(SUM(r.amount), 0)
                  FROM sale_returns r
                  JOIN sales s2 ON s2.id = r.original_sale_id
-                WHERE r.warehouse_id = cc.warehouse_id
+                WHERE r.register_id = cc.register_id
                   AND r.created_at > cc.period_start
                   AND r.created_at <= cc.period_end
-                  AND ( s2.created_at <= cc.period_start
+                  AND ( s2.created_at <= cc.period_start OR s2.register_id <> cc.register_id
                         OR (r.return_type = 'partial' AND NOT s2.is_cancelled) )) AS returns_total
        FROM cash_cuts cc
        LEFT JOIN users u ON u.id = cc.user_id
        LEFT JOIN cash_shifts cs ON cs.id = cc.shift_id
-       WHERE cc.warehouse_id = $1
+       LEFT JOIN cash_registers cr ON cr.id = cc.register_id
+       WHERE cc.warehouse_id = $1 AND ($4::int IS NULL OR cc.register_id = $4)
        ORDER BY cc.period_end DESC
        LIMIT $2 OFFSET $3`,
-      [warehouse_id || 1, limit, offset]
+      [warehouse_id || 1, limit, offset, regFilter]
     );
     res.json({
       cuts: result.rows,
@@ -1666,11 +1568,12 @@ app.get('/api/cash-cuts', async (req, res) => {
 
 
 app.get('/api/cash-cuts/summary/by-org', async (req, res) => {
-  const { warehouse_id, shift_id } = req.query;
+  const { register_id } = req.query;
+  const reg = regId(register_id);
   try {
     const lastCut = await pool.query(
-      `SELECT period_end FROM cash_cuts WHERE warehouse_id = $1 ORDER BY period_end DESC LIMIT 1`,
-      [warehouse_id || 1]
+      `SELECT period_end FROM cash_cuts WHERE register_id = $1 ORDER BY period_end DESC LIMIT 1`,
+      [reg]
     );
     const since = lastCut.rows[0]?.period_end || '1970-01-01';
 
@@ -1680,11 +1583,11 @@ app.get('/api/cash-cuts/summary/by-org', async (req, res) => {
       `SELECT o.id AS org_id, o.name AS org_name,
               COALESCE(SUM(s.total), 0) AS sales_total, COUNT(s.id) AS sale_count
        FROM organizations o
-       LEFT JOIN sales s ON s.org_id = o.id AND s.warehouse_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled
+       LEFT JOIN sales s ON s.org_id = o.id AND s.register_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled
        WHERE o.is_active = TRUE
        GROUP BY o.id, o.name
        ORDER BY o.name`,
-      [warehouse_id || 1, since]
+      [reg, since]
     );
 
     const methodsByOrg = await pool.query(
@@ -1692,9 +1595,9 @@ app.get('/api/cash-cuts/summary/by-org', async (req, res) => {
        FROM sale_payments sp
        JOIN sales s ON s.id = sp.sale_id
        JOIN payment_methods pm ON pm.id = sp.payment_method_id
-       WHERE s.warehouse_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled
+       WHERE s.register_id = $1 AND s.created_at > $2 AND NOT s.is_cancelled
        GROUP BY s.org_id, pm.name`,
-      [warehouse_id || 1, since]
+      [reg, since]
     );
 
     const result = salesByOrg.rows.map(org => ({
@@ -1755,26 +1658,29 @@ app.put('/api/customers/full/:id', async (req, res) => {
   }
 });
 
-
 // Ventas detalladas de un corte YA CERRADO (para reimprimir desde el historial)
 app.get('/api/cash-cuts/:id/sales', async (req, res) => {
   const { id } = req.params;
   try {
     const cut = await pool.query(
-      `SELECT cc.*, u.name AS user_name, cs.opening_fund,
+      `SELECT cc.*, u.name AS user_name, cs.opening_fund, cr.name AS register_name,
               (SELECT COALESCE(SUM(r.amount), 0) FROM sale_returns r
-                WHERE r.warehouse_id = cc.warehouse_id
+                 JOIN sales s2 ON s2.id = r.original_sale_id
+                WHERE r.register_id = cc.register_id
                   AND r.created_at > cc.period_start
-                  AND r.created_at <= cc.period_end) AS returns_total
+                  AND r.created_at <= cc.period_end
+                  AND ( s2.created_at <= cc.period_start OR s2.register_id <> cc.register_id
+                        OR (r.return_type = 'partial' AND NOT s2.is_cancelled) )) AS returns_total
        FROM cash_cuts cc
        LEFT JOIN users u ON u.id = cc.user_id
        LEFT JOIN cash_shifts cs ON cs.id = cc.shift_id
+       LEFT JOIN cash_registers cr ON cr.id = cc.register_id
        WHERE cc.id = $1`,
       [id]
     );
     if (cut.rows.length === 0) return res.status(404).json({ error: 'Corte no encontrado' });
 
-    const { warehouse_id, period_start, period_end } = cut.rows[0];
+    const { register_id, period_start, period_end } = cut.rows[0];
 
     const sales = await pool.query(
       `SELECT s.id, s.org_id, o.name AS org_name, s.total, s.created_at, s.is_cancelled, 
@@ -1786,10 +1692,10 @@ app.get('/api/cash-cuts/:id/sales', async (req, res) => {
        JOIN organizations o ON o.id = s.org_id
        LEFT JOIN sale_payments sp ON sp.sale_id = s.id
        LEFT JOIN payment_methods pm ON pm.id = sp.payment_method_id
-       WHERE s.warehouse_id = $1 AND s.created_at > $2 AND s.created_at <= $3
+       WHERE s.register_id = $1 AND s.created_at > $2 AND s.created_at <= $3
        GROUP BY s.id, o.name
        ORDER BY s.created_at ASC`,
-      [warehouse_id, period_start, period_end]
+      [register_id, period_start, period_end]
     );
 
     res.json({ cut: cut.rows[0], sales: sales.rows });
@@ -1799,11 +1705,12 @@ app.get('/api/cash-cuts/:id/sales', async (req, res) => {
 });
 // Ventas del período ACTUAL (aún no se ha cerrado el corte) — para imprimir un preview
 app.get('/api/cash-cuts/current-sales', async (req, res) => {
-  const { warehouse_id } = req.query;
+  const { register_id } = req.query;
+  const reg = regId(register_id);
   try {
     const lastCut = await pool.query(
-      `SELECT period_end FROM cash_cuts WHERE warehouse_id = $1 ORDER BY period_end DESC LIMIT 1`,
-      [warehouse_id || 1]
+      `SELECT period_end FROM cash_cuts WHERE register_id = $1 ORDER BY period_end DESC LIMIT 1`,
+      [reg]
     );
     const since = lastCut.rows[0]?.period_end || '1970-01-01';
 
@@ -1817,10 +1724,10 @@ app.get('/api/cash-cuts/current-sales', async (req, res) => {
        JOIN organizations o ON o.id = s.org_id
        LEFT JOIN sale_payments sp ON sp.sale_id = s.id
        LEFT JOIN payment_methods pm ON pm.id = sp.payment_method_id
-       WHERE s.warehouse_id = $1 AND s.created_at > $2
+       WHERE s.register_id = $1 AND s.created_at > $2
        GROUP BY s.id, o.name
        ORDER BY s.created_at ASC`,
-      [warehouse_id || 1, since]
+      [reg, since]
     );
 
     res.json({ period_start: since, sales: sales.rows });
@@ -1828,6 +1735,7 @@ app.get('/api/cash-cuts/current-sales', async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 });
+
 
 
 // ================= PRODUCTOS: LISTADO Y EDICIÓN (para el dashboard) =================
@@ -2131,12 +2039,13 @@ app.get('/api/reports/sales-daily', async (req, res) => {
  
 // Ventas "en vivo": últimas N, o de las últimas X horas
 app.get('/api/reports/sales-live', async (req, res) => {
-  const { warehouse_id, minutes = 240 } = req.query;
+  const { warehouse_id, register_id, minutes = 240 } = req.query;
   const wantsToday = String(minutes) === 'today';
   try {
     const result = await pool.query(
       `SELECT s.id, s.org_id, o.name AS org_name, s.total, s.created_at, s.is_cancelled,
-              u.name AS cashier_name,
+              u.name AS cashier_name, s.register_id,
+              (SELECT name FROM cash_registers WHERE id = s.register_id) AS register_name,
               COALESCE(
                 json_agg(json_build_object('method_name', pm.name, 'amount', sp.amount))
                 FILTER (WHERE sp.id IS NOT NULL), '[]'
@@ -2152,6 +2061,7 @@ app.get('/api/reports/sales-live', async (req, res) => {
           LIMIT 1)
        )
        WHERE s.warehouse_id = $1
+         AND ($4::int IS NULL OR s.register_id = $4)
          AND s.created_at >= CASE
                WHEN $2 THEN (date_trunc('day', NOW() AT TIME ZONE 'America/Mexico_City')
                              AT TIME ZONE 'America/Mexico_City') AT TIME ZONE 'UTC'
@@ -2160,7 +2070,7 @@ app.get('/api/reports/sales-live', async (req, res) => {
        GROUP BY s.id, o.name, u.name
        ORDER BY s.created_at DESC
        LIMIT 500`,
-      [warehouse_id || 1, wantsToday, wantsToday ? '0' : String(minutes)]
+      [warehouse_id || 1, wantsToday, wantsToday ? '0' : String(minutes), register_id ? Number(register_id) : null]
     );
     res.json(result.rows.map(r => ({ ...r, total: Number(r.total) })));
   } catch (error) {
@@ -2713,21 +2623,22 @@ app.delete('/api/cafe/recipe/:recipeId', async (req, res) => {
 // ================= VENTAS PENDIENTES (F12) =================
 
 app.get('/api/held-sales', async (req, res) => {
-  const { warehouse_id } = req.query;
+  const { register_id } = req.query;
   try {
     const result = await pool.query(
       `SELECT hs.id, hs.label, hs.customer_name, hs.total, hs.created_at, u.name AS user_name
        FROM held_sales hs
        LEFT JOIN users u ON u.id = hs.user_id
-       WHERE hs.warehouse_id = $1
+       WHERE hs.register_id = $1
        ORDER BY hs.created_at ASC`,
-      [warehouse_id || 1]
+      [regId(register_id)]
     );
     res.json(result.rows);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
+
 
 app.get('/api/held-sales/:id', async (req, res) => {
   try {
@@ -2741,25 +2652,26 @@ app.get('/api/held-sales/:id', async (req, res) => {
 
 app.post('/api/held-sales', async (req, res) => {
   const {
-    warehouse_id, user_id, label, cart, cafe_cart,
+    warehouse_id, register_id, user_id, label, cart, cafe_cart,
     customer_id, customer_name, discount_amount, discount_notes, total,
   } = req.body;
   try {
     const result = await pool.query(
       `INSERT INTO held_sales
-       (warehouse_id, user_id, label, cart_json, cafe_cart_json, customer_id, customer_name,
+       (warehouse_id, register_id, user_id, label, cart_json, cafe_cart_json, customer_id, customer_name,
         discount_amount, discount_notes, total)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+       VALUES ($1,$11,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
       [warehouse_id || 1, user_id || null, label || null,
        JSON.stringify(cart || []), JSON.stringify(cafe_cart || []),
        customer_id || null, customer_name || null,
-       discount_amount || 0, discount_notes || null, total]
+       discount_amount || 0, discount_notes || null, total, regId(register_id)]
     );
     res.json({ success: true, id: result.rows[0].id });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
+
 
 app.delete('/api/held-sales/:id', async (req, res) => {
   try {
@@ -2775,15 +2687,17 @@ app.delete('/api/held-sales/:id', async (req, res) => {
 
 // Consulta si hay turno abierto, y si no, sugiere el fondo del último turno cerrado
 app.get('/api/cash-shifts/current', async (req, res) => {
-  const { warehouse_id } = req.query;
+  const { register_id } = req.query;
+  const reg = regId(register_id);
   try {
     const openShift = await pool.query(
-      `SELECT cs.*, u.name AS opened_by_name
+      `SELECT cs.*, u.name AS opened_by_name, cr.name AS register_name
        FROM cash_shifts cs
        LEFT JOIN users u ON u.id = cs.opened_by_user_id
-       WHERE cs.warehouse_id = $1 AND cs.status = 'open'
+       LEFT JOIN cash_registers cr ON cr.id = cs.register_id
+       WHERE cs.register_id = $1 AND cs.status = 'open'
        ORDER BY cs.opened_at DESC LIMIT 1`,
-      [warehouse_id || 1]
+      [reg]
     );
 
     if (openShift.rows.length > 0) {
@@ -2792,9 +2706,9 @@ app.get('/api/cash-shifts/current', async (req, res) => {
 
     const lastClosed = await pool.query(
       `SELECT next_opening_fund FROM cash_shifts
-       WHERE warehouse_id = $1 AND status = 'closed'
+       WHERE register_id = $1 AND status = 'closed'
        ORDER BY closed_at DESC LIMIT 1`,
-      [warehouse_id || 1]
+      [reg]
     );
 
     res.json({
@@ -2808,27 +2722,30 @@ app.get('/api/cash-shifts/current', async (req, res) => {
 });
 
 app.post('/api/cash-shifts/open', async (req, res) => {
-  const { warehouse_id, user_id, opening_fund } = req.body;
+  const { warehouse_id, register_id, user_id, opening_fund } = req.body;
+  const reg = regId(register_id);
   try {
     if (!opening_fund || Number(opening_fund) <= 0) {
       return res.status(400).json({ error: 'El fondo debe ser mayor a $0 para operar la caja.' });
     }
 
     const existing = await pool.query(
-      `SELECT id FROM cash_shifts WHERE warehouse_id = $1 AND status = 'open'`,
-      [warehouse_id || 1]
+      `SELECT id FROM cash_shifts WHERE register_id = $1 AND status = 'open'`,
+      [reg]
     );
     if (existing.rows.length > 0) {
       return res.status(409).json({ error: 'Ya hay un turno abierto en esta caja.' });
     }
 
     const result = await pool.query(
-      `INSERT INTO cash_shifts (warehouse_id, opened_by_user_id, opening_fund, status)
-       VALUES ($1,$2,$3,'open') RETURNING id`,
-      [warehouse_id || 1, user_id || null, opening_fund]
+      `INSERT INTO cash_shifts (warehouse_id, register_id, opened_by_user_id, opening_fund, status)
+       VALUES ($1,$2,$3,$4,'open') RETURNING id`,
+      [warehouse_id || 1, reg, user_id || null, opening_fund]
     );
     res.json({ success: true, shift_id: result.rows[0].id });
   } catch (error) {
+    // Índice único: otra computadora abrió el turno de esta caja al mismo tiempo
+    if (error.code === '23505') return res.status(409).json({ error: 'Ya hay un turno abierto en esta caja.' });
     res.status(500).json({ error: error.message });
   }
 });
@@ -2963,7 +2880,7 @@ app.get('/api/sales/:id/detail', async (req, res) => {
 // Cancelar TODA la venta — revierte todo el inventario asociado
 app.post('/api/sales/:id/cancel', async (req, res) => {
   const { id } = req.params;
-  const { reason, user_id, warehouse_id } = req.body;
+  const { reason, user_id, warehouse_id, register_id } = req.body;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -3006,9 +2923,10 @@ app.post('/api/sales/:id/cancel', async (req, res) => {
     await client.query(`UPDATE sales SET is_cancelled = TRUE WHERE id = $1`, [id]);
 
     await client.query(
-      `INSERT INTO sale_returns (original_sale_id, warehouse_id, return_type, amount, reason, user_id)
-       VALUES ($1,$2,'full',$3,$4,$5)`,
-      [id, warehouse_id || sale.warehouse_id || 1, sale.total, reason, user_id || null]
+      `INSERT INTO sale_returns (original_sale_id, warehouse_id, register_id, return_type, amount, reason, user_id)
+       VALUES ($1,$2,$6,'full',$3,$4,$5)`,
+      [id, warehouse_id || sale.warehouse_id || 1, sale.total, reason, user_id || null,
+       register_id ? Number(register_id) : (sale.register_id || 1)]
     );
 
     await client.query('COMMIT');
@@ -3025,7 +2943,7 @@ app.post('/api/sales/:id/cancel', async (req, res) => {
 app.post('/api/sales/:id/items/return', async (req, res) => {
   const { id } = req.params;
   const {
-    sale_detail_id, cafe_sale_detail_id, quantity, reason, user_id, warehouse_id,
+    sale_detail_id, cafe_sale_detail_id, quantity, reason, user_id, warehouse_id, register_id,
   } = req.body;
   const client = await pool.connect();
   try {
@@ -3114,9 +3032,9 @@ app.post('/api/sales/:id/items/return', async (req, res) => {
     }
 
     await client.query(
-      `INSERT INTO sale_returns (original_sale_id, warehouse_id, return_type, amount, reason, user_id)
-       VALUES ($1,$2,'partial',$3,$4,$5)`,
-      [id, warehouse_id || 1, amount, reason, user_id || null]
+      `INSERT INTO sale_returns (original_sale_id, warehouse_id, register_id, return_type, amount, reason, user_id)
+       VALUES ($1,$2,$6,'partial',$3,$4,$5)`,
+      [id, warehouse_id || 1, amount, reason, user_id || null, regId(register_id)]
     );
 
     await client.query('COMMIT');
@@ -3124,6 +3042,142 @@ app.post('/api/sales/:id/items/return', async (req, res) => {
   } catch (error) {
     await client.query('ROLLBACK');
     res.status(500).json({ error: error.message });
+  } finally {
+    client.release();
+  }
+});
+
+// Devolución parcial de un ticket (tienda y/o café)
+app.post('/api/sales/:id/return', async (req, res) => {
+  const saleId = Number(req.params.id);
+  const { warehouse_id, register_id, user_id, reason, items } = req.body;
+
+  if (!reason || !String(reason).trim())
+    return res.status(400).json({ error: 'El motivo es obligatorio' });
+  if (!Array.isArray(items) || items.length === 0)
+    return res.status(400).json({ error: 'No hay productos para devolver' });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const saleRes = await client.query(
+      `SELECT id, org_id, warehouse_id, is_cancelled FROM sales WHERE id = $1 FOR UPDATE`,
+      [saleId]
+    );
+    if (saleRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Venta no encontrada' });
+    }
+    const sale = saleRes.rows[0];
+    if (sale.is_cancelled) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'La venta está cancelada, no admite devoluciones' });
+    }
+    const whId = warehouse_id || sale.warehouse_id || 1;
+
+    // 1) Validar y calcular cada línea
+    const lines = [];
+    for (const it of items) {
+      const qty = Number(it.quantity);
+      if (!(qty > 0)) throw new Error('Cantidad inválida');
+
+      if (it.sale_detail_id) {
+        const d = await client.query(
+          `SELECT sd.id, sd.product_id, sd.quantity, sd.unit_price, p.name
+           FROM sale_details sd JOIN products p ON p.id = sd.product_id
+           WHERE sd.id = $1 AND sd.sale_id = $2`,
+          [it.sale_detail_id, saleId]
+        );
+        if (d.rows.length === 0) throw new Error('Producto no pertenece a este ticket');
+        const r = await client.query(
+          `SELECT COALESCE(SUM(quantity),0) AS done FROM sale_return_items WHERE sale_detail_id = $1`,
+          [it.sale_detail_id]
+        );
+        const available = Number(d.rows[0].quantity) - Number(r.rows[0].done);
+        if (qty > available + 0.0001)
+          throw new Error(`"${d.rows[0].name}": solo quedan ${available} por devolver`);
+        lines.push({
+          type: 'store', detailId: d.rows[0].id, productId: d.rows[0].product_id,
+          name: d.rows[0].name, qty, unitPrice: Number(d.rows[0].unit_price),
+          restock: it.restock !== false,
+        });
+      } else if (it.cafe_sale_detail_id) {
+        // ⚠️ Ajusta los nombres de columna si cafe_sale_details usa otros
+        const d = await client.query(
+          `SELECT id, product_name AS name, quantity, unit_price
+           FROM cafe_sale_details WHERE id = $1 AND sale_id = $2`,
+          [it.cafe_sale_detail_id, saleId]
+        );
+        if (d.rows.length === 0) throw new Error('Producto de café no pertenece a este ticket');
+        const r = await client.query(
+          `SELECT COALESCE(SUM(quantity),0) AS done FROM sale_return_items WHERE cafe_sale_detail_id = $1`,
+          [it.cafe_sale_detail_id]
+        );
+        const available = Number(d.rows[0].quantity) - Number(r.rows[0].done);
+        if (qty > available + 0.0001)
+          throw new Error(`"${d.rows[0].name}": solo quedan ${available} por devolver`);
+        lines.push({
+          type: 'cafe', detailId: d.rows[0].id, name: d.rows[0].name,
+          qty, unitPrice: Number(d.rows[0].unit_price), restock: false,
+        });
+      } else {
+        throw new Error('Línea sin identificador de detalle');
+      }
+    }
+
+    const total = Number(lines.reduce((a, l) => a + l.unitPrice * l.qty, 0).toFixed(2));
+
+    // 2) Cabecera de la devolución
+    const retRes = await client.query(
+      `INSERT INTO sale_returns (original_sale_id, warehouse_id, register_id, amount, reason, user_id, return_type)
+       VALUES ($1,$2,$6,$3,$4,$5,'partial') RETURNING id`,
+      [saleId, whId, total, String(reason).trim(), user_id || null, regId(register_id)]
+    );
+    const returnId = retRes.rows[0].id;
+
+    // 3) Detalle + inventario
+    for (const l of lines) {
+      const amount = Number((l.unitPrice * l.qty).toFixed(2));
+      await client.query(
+        `INSERT INTO sale_return_items
+         (return_id, sale_detail_id, cafe_sale_detail_id, product_name, quantity, unit_price, amount, restocked)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [returnId, l.type === 'store' ? l.detailId : null, l.type === 'cafe' ? l.detailId : null,
+         l.name, l.qty, l.unitPrice, amount, l.restock]
+      );
+
+      if (l.type === 'store' && l.restock) {
+        const invRes = await client.query(
+          `SELECT quantity FROM inventory WHERE org_id=$1 AND warehouse_id=$2 AND product_id=$3`,
+          [sale.org_id, whId, l.productId]
+        );
+        const before = parseFloat(invRes.rows[0]?.quantity || 0);
+        const after = before + l.qty;
+
+        await client.query(
+          `INSERT INTO inventory (org_id, warehouse_id, product_id, quantity)
+           VALUES ($1,$2,$3,$4)
+           ON CONFLICT (org_id, warehouse_id, product_id)
+           DO UPDATE SET quantity = $4, last_update = NOW()`,
+          [sale.org_id, whId, l.productId, after]
+        );
+        await client.query(
+          `INSERT INTO inventory_movements
+           (org_id, warehouse_id, product_id, movement_type, quantity,
+            quantity_before, quantity_after, unit_cost, reference_type, reference_id, user_id, notes)
+           VALUES ($1,$2,$3,'devolucion',$4,$5,$6,$7,'return',$8,$9,$10)`,
+          [sale.org_id, whId, l.productId, l.qty, before, after, l.unitPrice,
+           returnId, user_id || null, String(reason).trim()]
+        );
+      }
+    }
+
+    await client.query('COMMIT');
+    res.json({ success: true, returnId, amount: total });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    res.status(400).json({ error: error.message });
   } finally {
     client.release();
   }
@@ -3190,7 +3244,7 @@ app.get('/api/expense-concepts', async (req, res) => {
 });
 
 app.post('/api/expenses', async (req, res) => {
-  const { warehouse_id, concept, amount, user_id, apply_now } = req.body;
+  const { warehouse_id, register_id, concept, amount, user_id, apply_now } = req.body;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -3201,9 +3255,10 @@ app.post('/api/expenses', async (req, res) => {
     );
 
     const result = await client.query(
-      `INSERT INTO expenses (warehouse_id, concept, amount, remaining_amount, status, applied_at, user_id)
-       VALUES ($1,$2,$3,$3,$4,$5,$6) RETURNING id`,
-      [warehouse_id || 1, concept, amount, apply_now ? 'applied' : 'pending', apply_now ? new Date() : null, user_id || null]
+      `INSERT INTO expenses (warehouse_id, register_id, concept, amount, remaining_amount, status, applied_at, user_id)
+       VALUES ($1,$7,$2,$3,$3,$4,$5,$6) RETURNING id`,
+      [warehouse_id || 1, concept, amount, apply_now ? 'applied' : 'pending', apply_now ? new Date() : null, user_id || null,
+       regId(register_id)]
     );
 
     await client.query('COMMIT');
@@ -3217,28 +3272,28 @@ app.post('/api/expenses', async (req, res) => {
 });
 
 app.get('/api/expenses', async (req, res) => {
-  const { warehouse_id, status } = req.query;
+  const { warehouse_id, register_id, status } = req.query;
+  // Con register_id (POS): solo los egresos de esa caja. Sin él: todos los del almacén.
+  const regFilter = register_id ? Number(register_id) : null;
   try {
-    const result = status
-      ? await pool.query(
-          `SELECT e.id, e.concept, e.amount, e.remaining_amount, e.status, e.applied_at, e.created_at, u.name AS user_name
-           FROM expenses e LEFT JOIN users u ON u.id = e.user_id
-           WHERE e.warehouse_id = $1 AND e.status = $2
-           ORDER BY e.created_at DESC`,
-          [warehouse_id || 1, status]
-        )
-      : await pool.query(
-          `SELECT e.id, e.concept, e.amount, e.remaining_amount, e.status, e.applied_at, e.created_at, u.name AS user_name
-           FROM expenses e LEFT JOIN users u ON u.id = e.user_id
-           WHERE e.warehouse_id = $1
-           ORDER BY e.created_at DESC`,
-          [warehouse_id || 1]
-        );
+    const result = await pool.query(
+      `SELECT e.id, e.concept, e.amount, e.remaining_amount, e.status, e.applied_at, e.created_at,
+              u.name AS user_name, e.register_id, cr.name AS register_name
+       FROM expenses e
+       LEFT JOIN users u ON u.id = e.user_id
+       LEFT JOIN cash_registers cr ON cr.id = e.register_id
+       WHERE e.warehouse_id = $1
+         AND ($2::varchar IS NULL OR e.status = $2)
+         AND ($3::int IS NULL OR e.register_id = $3)
+       ORDER BY e.created_at DESC`,
+      [warehouse_id || 1, status || null, regFilter]
+    );
     res.json(result.rows);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
+
 
 app.post('/api/expenses/:id/apply', async (req, res) => {
   const { id } = req.params;
@@ -3445,7 +3500,7 @@ app.get('/api/cfdi-usage', async (req, res) => {
 
 
 app.get('/api/reports/cash-fund-summary', async (req, res) => {
-  const { warehouse_id, from, to } = req.query;
+  const { warehouse_id, register_id, from, to } = req.query;
   try {
     const result = await pool.query(
       `SELECT
@@ -3457,9 +3512,10 @@ app.get('/api/reports/cash-fund-summary', async (req, res) => {
        FROM cash_cuts cc
        LEFT JOIN cash_shifts cs ON cs.id = cc.shift_id
        WHERE cc.warehouse_id = $1
+         AND ($4::int IS NULL OR cc.register_id = $4)
          AND ($2::date IS NULL OR (cc.period_end AT TIME ZONE 'UTC' AT TIME ZONE 'America/Mexico_City') >= $2::date)
          AND ($3::date IS NULL OR (cc.period_end AT TIME ZONE 'UTC' AT TIME ZONE 'America/Mexico_City') < $3::date + interval '1 day')`,
-      [warehouse_id || 1, from || null, to || null]
+      [warehouse_id || 1, from || null, to || null, register_id ? Number(register_id) : null]
     );
     const r = result.rows[0];
     res.json({
@@ -3506,13 +3562,14 @@ app.get('/api/reports/sales-matrix', async (req, res) => {
   }
 });
 app.post('/api/cart-removals', async (req, res) => {
-  const { warehouse_id, org_id, product_type, product_id, product_name, quantity_removed, reason, user_id } = req.body;
+  const { warehouse_id, register_id, org_id, product_type, product_id, product_name, quantity_removed, reason, user_id } = req.body;
   try {
     const result = await pool.query(
       `INSERT INTO cart_item_removals
-       (warehouse_id, org_id, product_type, product_id, product_name, quantity_removed, reason, user_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
-      [warehouse_id || 1, org_id || null, product_type, product_id || null, product_name, quantity_removed, reason, user_id || null]
+       (warehouse_id, register_id, org_id, product_type, product_id, product_name, quantity_removed, reason, user_id)
+       VALUES ($1,$9,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+      [warehouse_id || 1, org_id || null, product_type, product_id || null, product_name, quantity_removed, reason, user_id || null,
+       regId(register_id)]
     );
     res.json({ success: true, id: result.rows[0].id });
   } catch (error) {
