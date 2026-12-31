@@ -388,8 +388,12 @@ app.post('/api/sales', async (req, res) => {
   try {
     await client.query('BEGIN');
 
+    for (const item of items) {
+      item.quantity = qty3(item.quantity);
+      if (!(item.quantity > 0)) throw new Error('Cantidad inválida en la venta');
+    }
     const subtotalVenta = items.reduce(
-      (acc, item) => acc + (parseFloat(item.price) * item.quantity), 0
+      (acc, item) => acc + round2(parseFloat(item.price) * item.quantity), 0
     );
   const totalConIva = Math.max(subtotalVenta - (Number(discount_amount) || 0), 0);
 
@@ -404,9 +408,9 @@ app.post('/api/sales', async (req, res) => {
 
     for (const item of items) {
       const detailRes = await client.query(
-        `INSERT INTO sale_details (sale_id, product_id, quantity, unit_price, subtotal)
-        VALUES ($1,$2,$3,$4,$5) RETURNING id`,
-        [saleId, item.id, item.quantity, item.price, item.price * item.quantity]
+        `INSERT INTO sale_details (sale_id, product_id, quantity, unit_price, subtotal, weight_source)
+        VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+        [saleId, item.id, item.quantity, item.price, round2(item.price * item.quantity), weightSrc(item.weight_source)]
       );
       const saleDetailId = detailRes.rows[0].id;
 
@@ -1050,6 +1054,10 @@ app.put('/api/organizations/:id/loyalty-settings', async (req, res) => {
   }
 });
 const regId = (v) => Number(v) || 1;
+// Granel: cantidades en kg con 3 decimales; importes redondeados a centavos por renglón.
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+const qty3 = (n) => Math.round((Number(n) + Number.EPSILON) * 1000) / 1000;
+const weightSrc = (v) => (v === 'scale' || v === 'manual' ? v : null);
 app.get('/api/cash-registers', async (req, res) => {
   const { warehouse_id } = req.query;
   try {
@@ -2376,7 +2384,7 @@ app.post('/api/promotions/evaluate', async (req, res) => {
         discount = Math.min(Number(promo.discount_amount), eligibleSubtotal);
       } else if (promo.type === 'nxm') {
         // Expandir a precios individuales, ordenar de mayor a menor, agrupar en bloques de buy_qty
-        const unitPrices = eligible.flatMap(i => Array(i.quantity).fill(i.unit_price));
+        const unitPrices = eligible.flatMap(i => Array(Number.isInteger(Number(i.quantity)) ? Number(i.quantity) : 0).fill(i.unit_price));
         unitPrices.sort((a, b) => b - a);
 
         const buyQty = promo.buy_qty;
@@ -2837,7 +2845,7 @@ app.get('/api/sales/:id/detail', async (req, res) => {
     const sale = saleRes.rows[0];
 
     const normalItems = await pool.query(
-      `SELECT sd.id AS sale_detail_id, sd.quantity, sd.returned_quantity, sd.unit_price, sd.subtotal, p.name
+      `SELECT sd.id AS sale_detail_id, sd.quantity, sd.returned_quantity, sd.unit_price, sd.subtotal, sd.weight_source, p.unit_type, p.name
        FROM sale_details sd JOIN products p ON p.id = sd.product_id
        WHERE sd.sale_id = $1 ORDER BY sd.id`,
       [id]
@@ -2959,7 +2967,7 @@ app.post('/api/sales/:id/items/return', async (req, res) => {
       const remaining = Number(line.quantity) - Number(line.returned_quantity);
       if (quantity > remaining) throw new Error(`Solo quedan ${remaining} unidades disponibles para devolver`);
 
-      amount = Number(line.unit_price) * quantity;
+      amount = round2(Number(line.unit_price) * quantity);
       await client.query(`UPDATE sale_details SET returned_quantity = returned_quantity + $1 WHERE id = $2`, [quantity, sale_detail_id]);
 
       const movRes = await client.query(
@@ -3126,7 +3134,7 @@ app.post('/api/sales/:id/return', async (req, res) => {
       }
     }
 
-    const total = Number(lines.reduce((a, l) => a + l.unitPrice * l.qty, 0).toFixed(2));
+    const total = Number(lines.reduce((a, l) => a + round2(l.unitPrice * l.qty), 0).toFixed(2));
 
     // 2) Cabecera de la devolución
     const retRes = await client.query(
